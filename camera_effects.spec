@@ -22,6 +22,8 @@ a = Analysis(
         # effects_lib is imported as a regular module — PyInstaller picks it up
         # automatically, but list it explicitly to be safe
         ('effects_lib.py', '.'),
+        # Window/taskbar icon (the .exe icon itself comes from icon= below)
+        ('icon.png', '.'),
     ] + mediapipe_datas,
     hiddenimports=[
         'mediapipe',
@@ -60,4 +62,5 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon='icon.ico',
 )
