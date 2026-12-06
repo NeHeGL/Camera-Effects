@@ -141,7 +141,9 @@ Releases are made the same way: the GitHub **Release** workflow (`.github/workfl
 
 ## License
 
-This is a personal project — use it however you like.
+Licensed under the **GNU General Public License v3.0** (GPL-3.0). Free to use and change; if you share a modified version, you must share its source under the same license. See [LICENSE](LICENSE).
+
+© 2026 Jeff Molofee
 
 ---
 
