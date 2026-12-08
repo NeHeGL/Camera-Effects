@@ -150,3 +150,9 @@ Licensed under the **GNU General Public License v3.0** (GPL-3.0). Free to use an
 <p align="center">
   <img src="app_image.jpg" alt="Camera Effects Playground Screenshot" />
 </p>
+
+## Support
+
+If you find this project useful, you can support my work on [Ko-fi](https://ko-fi.com/nehegl).
+
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/nehegl)
