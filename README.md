@@ -6,6 +6,13 @@ A real-time webcam effects application built with Python, PyQt6, OpenCV, and Med
 
 ---
 
+## What's New in v1.3.0
+
+- **Added: Doll Head** — replaces your head with a big-headed vinyl doll that blinks, looks around and talks along with you:
+  - **Looks Like Me** (default) picks up your skin, eye, brow and hair colour and facial hair; or choose one of three preset dolls
+  - **Face (Like Me)**: **Auto** (default) guesses a man's or woman's face for each person, or set Man or Woman yourself
+  - **Head Size** slider
+
 ## What's New in v1.0.4
 
 - **Added: Beauty (美颜)** — a Chinese-style face beauty filter, face-tracked and running locally:
@@ -67,8 +74,8 @@ The project was built alongside my kids, who contributed ideas, tested effects l
 
 - Automatic webcam detection with support for multiple camera devices
 - **Background replacement** — Blur, Solid Color, and Custom Image modes powered by MediaPipe neural segmentation
-- **31 real-time special effects** (plus None), each with adjustable parameters:
-  - Angry Eyes, ASCII Art, Beauty (美颜), Blaze, Cartoon, Emboss
+- **32 real-time special effects** (plus None), each with adjustable parameters:
+  - Angry Eyes, ASCII Art, Beauty (美颜), Blaze, Cartoon, Doll Head, Emboss
   - Glitch, Hamster Eyes, Kaleidoscope, Mirror (Horizontal & Vertical), Mummy
   - Neon Edge, Night Vision, Oil Painting, Pixelate, Pro-Mist
   - Psychedelic, Radar, Rotating Cube, Roto-Zoom, Sid Eyes
@@ -90,7 +97,9 @@ The project was built alongside my kids, who contributed ideas, tested effects l
 pip install opencv-python opencv-contrib-python numpy PyQt6 mediapipe
 ```
 
-- The MediaPipe face landmarker model (`face_landmarker.task`) is not included in this repository due to file size. It is downloaded automatically from Google's MediaPipe storage the first time a face-landmark effect (Hamster Eyes, Angry Eyes, So Pretty, Sid Eyes, Vampire, Zombie, Skeleton, Mummy, Beauty) is activated, and saved next to `camera_effects.py` for all future runs.
+- The MediaPipe face landmarker model (`face_landmarker.task`) is not included in this repository due to file size. It is downloaded automatically from Google's MediaPipe storage the first time a face-landmark effect (Hamster Eyes, Angry Eyes, So Pretty, Sid Eyes, Vampire, Zombie, Skeleton, Mummy, Beauty, Doll Head) is activated, and saved next to `camera_effects.py` for all future runs.
+- Doll Head also downloads MediaPipe's selfie segmentation model (`selfie_multiclass_256x256.tflite`) on first use, to read your hair colour and cover your own head
+- Doll Head's **Auto** face choice downloads the [tinylens gender classifier](https://huggingface.co/tinylens/gender-classifier-small) (Apache-2.0) on first use; it guesses from appearance, so pick Man or Woman if it gets someone wrong
 
 ---
 

@@ -2250,6 +2250,852 @@ def fx_beauty(frame, state):
     return out
 
 # Effect registry — None pinned first, rest sorted alphabetically by label
+# ── Doll Head — big-head collectible doll that replaces the head and copies expressions ──
+_DOLL_STYLES = [   # BGR: hair, iris, lips, eyeshadow
+    {'hair': (28, 24, 150),  'iris': (62, 92, 60),   'lip': (45, 55, 190),  'shadow': (150, 90, 120), 'acc': 'horns'},
+    {'hair': (125, 215, 238), 'iris': (80, 112, 88), 'lip': (60, 80, 205),  'shadow': (110, 130, 190), 'acc': 'bow'},
+    {'hair': (150, 70, 95),  'iris': (165, 105, 40), 'lip': (38, 24, 30),   'shadow': (165, 95, 125), 'acc': 'clips'},
+]
+_DOLL_SKIN = (188, 214, 238)
+_DOLL_INK = (30, 22, 34)
+_DOLL_S = 0.75                        # canvas px per design unit (design space is 900 x 1100)
+_DOLL_W, _DOLL_H = 675, 825
+_doll_cache = {}
+
+
+def _doll_new():
+    return np.zeros((_DOLL_H, _DOLL_W, 4), np.float32)      # premultiplied BGRA, alpha 0..1
+
+
+def _doll_spline(pts, closed=True, n=12):
+    """Catmull-Rom curve through the control points."""
+    p = np.asarray(pts, np.float32)
+    p = np.vstack([p[-1:], p, p[:2]]) if closed else np.vstack([p[:1], p, p[-1:]])
+    t = np.linspace(0, 1, n, endpoint=False, dtype=np.float32)[:, None]
+    seg = [0.5 * (2 * b + (c - a) * t + (2 * a - 5 * b + 4 * c - d) * t * t + (3 * b - a - 3 * c + d) * t ** 3)
+           for a, b, c, d in zip(p[:-3], p[1:-2], p[2:-1], p[3:])]
+    if not closed:
+        seg.append(p[-2:-1])
+    return np.vstack(seg)
+
+
+def _doll_paint(layer, color, polys=None, lines=None, width=1, blur=0.0, alpha=1.0, clip=None):
+    """Paint filled polygons or polylines (design units) over a premultiplied layer."""
+    shapes = [np.asarray(s, np.float32) * _DOLL_S for s in (polys if polys is not None else lines)]
+    pad = int(3 * blur * _DOLL_S + width * _DOLL_S) + 3
+    allp = np.vstack(shapes)
+    x0, y0 = np.maximum(allp.min(0).astype(int) - pad, 0)
+    x1, y1 = np.minimum(allp.max(0).astype(int) + pad, (_DOLL_W, _DOLL_H))
+    if x1 <= x0 or y1 <= y0:
+        return
+    m = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    ints = [np.rint((s - (x0, y0)) * 16).astype(np.int32) for s in shapes]
+    if polys is not None:
+        for s in ints:
+            cv2.fillPoly(m, [s], 255, cv2.LINE_AA, shift=4)
+    else:
+        cv2.polylines(m, ints, False, 255, max(1, int(round(width * _DOLL_S))), cv2.LINE_AA, shift=4)
+    a = m.astype(np.float32) * (alpha / 255.0)
+    if blur > 0:
+        a = cv2.GaussianBlur(a, (0, 0), blur * _DOLL_S)
+    if clip is not None:
+        a *= clip[y0:y1, x0:x1]
+    a = a[..., None]
+    dst = layer[y0:y1, x0:x1]
+    dst *= 1 - a
+    dst[..., :3] += a * np.asarray(color, np.float32)
+    dst[..., 3:] += a
+
+
+def _doll_ellipse(cx, cy, rx, ry, angle=0.0, n=48):
+    t = np.linspace(0, 2 * np.pi, n, endpoint=False, dtype=np.float32)
+    c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    x, y = rx * np.cos(t), ry * np.sin(t)
+    return np.stack([cx + x * c - y * s, cy + x * s + y * c], 1)
+
+
+def _doll_star(cx, cy, r, points=5):
+    t = np.arange(points * 2) * np.pi / points - np.pi / 2
+    rad = np.where(np.arange(points * 2) % 2 == 0, r, r * 0.45)
+    return np.stack([cx + rad * np.cos(t), cy + rad * np.sin(t)], 1)
+
+
+def _doll_locks(layer, rng, color, roots, count, spread, width, amp):
+    """Wavy strands following a guide curve, in random shades of the hair colour."""
+    guide = _doll_spline(roots, closed=False, n=24)
+    d = np.gradient(guide, axis=0)
+    nrm = np.stack([-d[:, 1], d[:, 0]], 1) / (np.linalg.norm(d, axis=1, keepdims=True) + 1e-6)
+    t = np.linspace(0, 1, len(guide))[:, None]
+    base = np.asarray(color, np.float32)
+    for i in range(count):
+        off = rng.uniform(-spread, spread)
+        wave = np.sin(t * rng.uniform(13, 17) + rng.uniform(-0.6, 0.6)) * amp * np.clip(t * 2.5, 0, 1)
+        strand = guide + nrm * (off * (0.45 + 0.55 * np.clip(t * 3, 0, 1)) + wave)
+        shade = rng.uniform(0.6, 1.2) if i < count * 0.8 else rng.uniform(1.25, 1.6)
+        w = width * rng.uniform(0.6, 1.2) if i < count * 0.8 else width * 0.25
+        _doll_paint(layer, np.clip(base * shade, 0, 255), lines=[strand], width=w)
+
+
+def _doll_bow(layer, cx, cy, size, angle, color, trim):
+    c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+    R = np.array([[c, s], [-s, c]], np.float32)
+
+    def place(pts):
+        return _doll_spline(np.asarray(pts, np.float32) * size @ R + (cx, cy), n=8)
+
+    for side in (-1, 1):
+        loop = [(0, -0.12), (side * 0.5, -0.55), (side, -0.45), (side * 0.9, 0.05), (side, 0.4), (side * 0.45, 0.3), (0, 0.12)]
+        tail = [(0, 0), (side * 0.35, 0.35), (side * 0.6, 0.95), (side * 0.25, 0.8), (side * 0.1, 0.95), (side * 0.02, 0.2)]
+        for shape in (tail, loop):
+            p = place(shape)
+            _doll_paint(layer, trim, polys=[p])
+            inner = (p - p.mean(0)) * 0.82 + p.mean(0)
+            _doll_paint(layer, color, polys=[inner])
+            _doll_paint(layer, np.multiply(color, 0.6), lines=[place([(side * 0.08, 0), (side * 0.6, -0.14)])], width=size * 0.04, blur=3)
+    _doll_paint(layer, np.multiply(color, 0.85), polys=[place([(-0.2, -0.2), (0.2, -0.2), (0.22, 0.2), (-0.22, 0.2)])])
+
+
+def _doll_paint_face(back, shadow=None, makeup=True):
+    # face: flat-chinned, wide-cheeked vinyl head
+    face = _doll_spline([(450, 172), (606, 198), (722, 292), (766, 436), (770, 570), (743, 656), (668, 697),
+                         (450, 706), (232, 697), (157, 656), (130, 570), (134, 436), (178, 292), (294, 198)])
+    fm = np.zeros((_DOLL_H, _DOLL_W), np.uint8)
+    cv2.fillPoly(fm, [np.rint(face * _DOLL_S * 16).astype(np.int32)], 255, cv2.LINE_AA, shift=4)
+    fm = fm.astype(np.float32) / 255.0
+    _doll_paint(back, _DOLL_SKIN, polys=[face])
+    _doll_paint(back, (105, 140, 185), lines=[np.vstack([face, face[:1]])], width=60, blur=24, alpha=0.75, clip=fm)
+    _doll_paint(back, (218, 240, 252), polys=[_doll_ellipse(450, 300, 140, 90)], blur=45, alpha=0.8, clip=fm)
+    for side in ((-1, 1) if makeup else ()):
+        ex = 450 + side * 172
+        _doll_paint(back, (105, 135, 232), polys=[_doll_ellipse(450 + side * 222, 618, 80, 50)], blur=26, alpha=0.6, clip=fm)
+        if shadow is not None:
+            _doll_paint(back, shadow, polys=[_doll_ellipse(ex + side * 10, 466, 118, 90)], blur=22, alpha=0.6, clip=fm)
+        star = _doll_star(450 + side * 238, 640, 22)
+        _doll_paint(back, (150, 120, 165), lines=[np.vstack([star, star[:1]])], width=4.5)
+    _doll_paint(back, (130, 165, 215), polys=[_doll_ellipse(450, 690, 45, 14)], blur=10, alpha=0.5, clip=fm)
+
+
+def _doll_static(si):
+    """(back hair + face, front hair + accessory) layers for one style, painted once."""
+    if si in _doll_cache:
+        return _doll_cache[si]
+    st = _DOLL_STYLES[si]
+    hair = st['hair']
+    dark = np.multiply(hair, 0.55)
+    rng = np.random.default_rng(7 + si)
+
+    back, front = _doll_new(), _doll_new()
+    _doll_paint(back, dark, polys=[_doll_spline([(450, 68), (690, 140), (805, 370), (815, 640), (790, 850),
+                                                 (660, 930), (610, 730), (450, 665), (290, 730), (240, 930), (110, 850), (85, 640),
+                                                 (95, 370), (210, 140)])])
+    for m in (False, True):
+        mx = (lambda pts: [(900 - x, y) for x, y in pts]) if m else (lambda pts: pts)
+        _doll_locks(back, rng, hair, mx([(330, 150), (140, 320), (150, 600), (125, 800), (170, 990)]), 70, 62, 13, 22)
+        _doll_locks(back, rng, hair, mx([(300, 250), (190, 500), (220, 720), (250, 950)]), 45, 45, 11, 20)
+
+    _doll_paint_face(back, st['shadow'])
+
+    # front hair: locks parted at the crown, framing the cheeks
+    for m in (False, True):
+        mx = (lambda pts: [(900 - x, y) for x, y in pts]) if m else (lambda pts: pts)
+        _doll_paint(front, dark, polys=[_doll_spline(mx([(462, 88), (300, 125), (180, 260), (120, 430),
+                                                         (140, 430), (195, 295), (320, 200), (462, 168)]))])
+        _doll_locks(front, rng, hair, mx([(462, 112), (290, 140), (165, 280), (112, 450), (118, 620), (95, 770)]), 45, 26, 9, 8)
+        _doll_locks(front, rng, hair, mx([(455, 100), (285, 118), (148, 265), (88, 450), (80, 640), (110, 830)]), 40, 34, 11, 16)
+
+    lace, print_blue = (215, 235, 240), (185, 165, 110)
+    if st['acc'] == 'bow':
+        band = _doll_spline([(215, 262), (300, 178), (450, 140), (600, 178), (685, 262)], closed=False)
+        _doll_paint(front, lace, lines=[band], width=42)
+        _doll_paint(front, print_blue, lines=[band], width=24)
+        _doll_bow(front, 655, 172, 135, -28, print_blue, lace)
+    elif st['acc'] == 'horns':
+        for side in (-1, 1):
+            _doll_paint(front, dark, polys=[_doll_spline([(450 + side * 150, 185), (450 + side * 205, 70),
+                                                          (450 + side * 272, 45), (450 + side * 285, 220)])])
+            _doll_bow(front, 450 + side * 225, 135, 82, side * -38, (70, 80, 62), (120, 135, 150))
+    else:
+        for side in (-1, 1):
+            _doll_paint(front, hair, polys=[_doll_spline([(450 + side * 160, 190), (450 + side * 215, 90),
+                                                          (450 + side * 275, 110), (450 + side * 280, 240)])])
+            for k in range(3):
+                x, y = 450 + side * (195 + 28 * k), 150 + 24 * k
+                _doll_paint(front, (190, 90, 45), lines=[_doll_ellipse(x, y, 34, 10, side * -55)[list(range(48)) + [0]]], width=7)
+                _doll_paint(front, (235, 215, 190), lines=[[(x - side * 6, y - 18), (x + side * 8, y + 8)]], width=4)
+
+    _doll_cache[si] = (back, front)
+    return _doll_cache[si]
+
+
+def _doll_eye(layer, st, cx, cy, side, openness, gaze):
+    rx, ry = 92.0 * st.get('eye', 1.0), 86.0 * st.get('eye', 1.0)
+    if st.get('crease') is not None and openness > 0.6:
+        arc = _doll_ellipse(cx, cy - 4, rx + 6, ry + 24, side * -6)[28:45]
+        _doll_paint(layer, st['crease'], lines=[arc], width=7, blur=3, alpha=0.7)
+    opening = _doll_ellipse(cx, cy, rx, ry, side * -6)
+    lid_y = cy - ry - 6 + (1 - openness) * (2 * ry - 22)            # upper lid comes down
+    if openness > 0.12:
+        eye = opening.copy()
+        eye[:, 1] = np.maximum(eye[:, 1], lid_y + 14 * ((eye[:, 0] - cx) / rx) ** 2)
+        clip = np.zeros((_DOLL_H, _DOLL_W), np.uint8)
+        cv2.fillPoly(clip, [np.rint(eye * _DOLL_S * 16).astype(np.int32)], 255, cv2.LINE_AA, shift=4)
+        clip = clip.astype(np.float32) / 255.0
+        _doll_paint(layer, (170, 195, 205), polys=[eye])
+        ix, iy = cx + gaze[0] * 26, cy + 6 + gaze[1] * 18
+        iris = np.asarray(st['iris'], np.float32)
+        _doll_paint(layer, iris * 0.35, polys=[_doll_ellipse(ix, iy, rx * 0.8, ry * 0.88)], clip=clip)
+        _doll_paint(layer, iris, polys=[_doll_ellipse(ix, iy, rx * 0.7, ry * 0.78)], blur=3, clip=clip)
+        _doll_paint(layer, np.clip(iris * 2.1 + 25, 0, 255), polys=[_doll_ellipse(ix, iy + 34, 48, 24)], blur=13, clip=clip)
+        _doll_paint(layer, (18, 14, 16), polys=[_doll_ellipse(ix, iy - 4, 33, 36)], blur=2, clip=clip)
+        _doll_paint(layer, (20, 16, 24), polys=[_doll_ellipse(cx, lid_y - 8, rx * 1.15, 40)], blur=14, alpha=0.75, clip=clip)
+        if st.get('man'):
+            _doll_paint(layer, (255, 250, 245), polys=[_doll_ellipse(ix + 16, iy - 26, 13, 13)], clip=clip)
+        else:
+            _doll_paint(layer, (255, 250, 245), polys=[_doll_star(ix + 6, iy - 32, 21)], clip=clip)
+            _doll_paint(layer, (255, 250, 245), polys=[_doll_star(ix - 8, iy + 28, 14, 4)], clip=clip)
+        _doll_paint(layer, (255, 250, 245), polys=[_doll_ellipse(ix + 30, iy + 6, 6, 6)], clip=clip)
+
+    # heavy upper lid line, then spiky lower / outer lashes
+    closed = 1 - openness
+    t = np.linspace(-1.02, 1.02, 30)
+    top = cy - ry * np.sqrt(np.clip(1 - t ** 2, 0, 1))
+    y = np.maximum(top, lid_y + 14 * t ** 2) if openness > 0.12 else cy + 30 - 30 * t ** 2
+    lid = np.stack([cx + t * rx, y], 1)
+    _doll_paint(layer, _DOLL_INK, lines=[lid], width=9 if st.get('man') else 17)
+    if st.get('man'):
+        return
+    outer = lid[-1] if side > 0 else lid[0]
+    _doll_paint(layer, _DOLL_INK, polys=[[outer + (0, -10), outer + (side * 34, -24 + 40 * closed), outer + (0, 10)]])
+    if openness > 0.12:
+        for deg in (22, 45, 68, 91, 114):
+            a = math.radians(deg if side > 0 else 180 - deg)
+            d = np.array([math.cos(a), math.sin(a)])
+            n = np.array([-d[1], d[0]])
+            root = np.array([cx, cy]) + d * (rx - 3, ry - 3)
+            _doll_paint(layer, _DOLL_INK, polys=[[root + n * 10, root + d * 27, root - n * 10]])
+        _doll_paint(layer, _DOLL_INK, lines=[opening[2:23]], width=6, alpha=0.8)
+
+
+def _doll_whisker_move(pts, ex, moustache):
+    """Where facial hair goes for this expression (design units)."""
+    p = np.array(pts, np.float32)
+    drop, smile = ex['mouth_open'] * 52, ex['smile']
+    half = 34 + 26 * ex['mouth_wide']
+    across = np.clip(np.abs(p[:, 0] - 450) / 115, 0, 1)        # 0 under the nose, 1 past the mouth corners
+    if moustache:                                             # rides the upper lip and its corners
+        p[:, 1] -= smile * (4 + 12 * np.clip(np.abs(p[:, 0] - 450) / 60, 0, 1))
+        p[:, 0] = 450 + (p[:, 0] - 450) * (half / 42.0)
+    else:                                                     # drops with the jaw, pulls up with a smile
+        p[:, 1] += drop * 0.6 * (1 - across ** 2) - smile * 10 * across * (1 - across) * 4
+    return p
+
+
+def _doll_features(layer, st, ex):
+    """Eyes, brows and mouth from the measured expression."""
+    for i, side in enumerate((-1, 1)):
+        cx = 450 + side * 172
+        _doll_eye(layer, st, cx, 500, side, ex['open'][i], ex['gaze'])
+        raise_, tilt = ex['brow'][i]
+        y = 368 - raise_ * 45
+        brow = _doll_spline([(cx - side * 55, y + 14 + tilt * 26), (cx + side * 8, y - 4), (cx + side * 68, y - 8 - tilt * 10)], closed=False)
+        heavy = 1.5 if st.get('man') else 1.0
+        _doll_paint(layer, np.multiply(st['hair'], 0.3), lines=[brow], width=11 * heavy)
+        _doll_paint(layer, np.multiply(st['hair'], 0.3), lines=[brow[:len(brow) // 2 + 4]], width=15 * heavy)
+
+    mo, wide, smile = ex['mouth_open'], 34 + 26 * ex['mouth_wide'], ex['smile']
+    nx, ny = ex.get('nose', (0.0, 0.0))                       # sticks out, so it swings more than the rest
+    tint = st.get('tint', 1.0)
+    _doll_paint(layer, np.multiply((115, 145, 205), tint), polys=[_doll_ellipse(450 + nx, 571 + ny, 11 + 3 * max(smile, 0), 6)],
+                blur=4, alpha=0.7)
+    _doll_paint(layer, np.multiply((225, 242, 255), tint), polys=[_doll_ellipse(446 + nx, 562 + ny, 7, 5)], blur=3, alpha=0.9)
+    cy = 622
+    corner = cy - smile * 16
+    upper = [(450 - wide, corner), (450 - wide * 0.45, cy - 17), (450, cy - 9), (450 + wide * 0.45, cy - 17), (450 + wide, corner)]
+    mid = [(450 + wide, corner), (450, cy + 1), (450 - wide, corner)]
+    drop = mo * 52
+    lower = [(450 + wide, corner), (450 + wide * 0.5, cy + 16 + drop), (450, cy + 20 + drop),
+             (450 - wide * 0.5, cy + 16 + drop), (450 - wide, corner)]
+    if mo > 0.06:
+        inner = _doll_spline([(450 - wide * 0.85, corner), (450, cy - 2), (450 + wide * 0.85, corner), (450, cy + 6 + drop)])
+        _doll_paint(layer, (30, 22, 75), polys=[inner])
+        if mo > 0.35:
+            _doll_paint(layer, (95, 90, 200), polys=[_doll_ellipse(450, cy + 2 + drop * 0.75, wide * 0.4, drop * 0.2)])
+        bottom = _doll_spline([(450 - wide * 0.8, cy + drop * 0.6), (450, cy + 6 + drop), (450 + wide * 0.8, cy + drop * 0.6),
+                               (450, cy + 22 + drop)])
+    else:
+        bottom = _doll_spline([(450 - wide, corner), (450, cy + 1)] + lower[:2][:1] + [(450 + wide * 0.5, cy + 16), (450, cy + 20),
+                              (450 - wide * 0.5, cy + 16)])
+    for colour, strength, shape, dots, moustache in st.get('whiskers', ()):
+        clip = st['skin_mask']
+        if not moustache and drop > 1:                        # the chin itself goes down with the jaw
+            M = np.float32([[1, 0, 0], [0, 1, drop * 0.35 * _DOLL_S]])
+            clip = np.maximum(clip, cv2.warpAffine(clip, M, (_DOLL_W, _DOLL_H)))
+        outline = _doll_whisker_move(_doll_spline(shape), ex, moustache)
+        _doll_paint(layer, colour, polys=[outline], blur=7, alpha=strength * 0.7, clip=clip)
+        if len(dots):
+            _doll_paint(layer, colour * 0.8, polys=[_doll_ellipse(x, y, 2.6, 2.6, n=6)
+                                                    for x, y in _doll_whisker_move(dots, ex, moustache)],
+                        alpha=strength * 0.55, clip=clip)
+    _doll_paint(layer, st['lip'], polys=[_doll_spline(upper + mid[1:])])
+    _doll_paint(layer, st['lip'], polys=[bottom])
+    _doll_paint(layer, (205, 215, 255), polys=[_doll_ellipse(461, cy + 11 + drop, 8, 4)], blur=2, alpha=0.8)
+
+
+def _doll_expression(pts, fw):
+    u, down = _axes(pts)
+
+    def ramp(v, lo, hi):
+        return float(np.clip((v - lo) / (hi - lo), 0, 1))
+
+    def dist(a, b):
+        return float(np.linalg.norm(pts[a] - pts[b]))
+
+    opens, brows, gaze = [], [], np.zeros(2)
+    # (lid top, lid bottom, corner, corner, iris, brow mid, brow inner, brow outer); image-left eye first
+    for top, bot, a, b, iris, bm, bi, bo in ((159, 145, 33, 133, 468, 105, 107, 70),
+                                             (386, 374, 263, 362, 473, 334, 336, 300)):
+        ew = dist(a, b) + 1e-6
+        opens.append(ramp(dist(top, bot) / ew, 0.10, 0.27))
+        off = pts[iris] - (pts[a] + pts[b]) * 0.5
+        gaze += (np.clip(off @ u / ew * 7, -1, 1), np.clip(off @ down / ew * 7, -1, 1))
+        lift = float((pts[(a)] + pts[b]) @ down * 0.5 - pts[bm] @ down) / fw
+        tilt = float((pts[bi] - pts[bo]) @ down) / fw
+        brows.append((float(np.clip((lift - 0.17) / 0.06, -1, 1)), float(np.clip((tilt + 0.01) / 0.05, -1, 1))))
+    lip_mid = (pts[13] + pts[14]) * 0.5
+    yaw = float((pts[1] - (pts[234] + pts[454]) * 0.5) @ u) / fw
+    eye_mid = (pts[33] + pts[263]) * 0.5
+    # how far down the eyes-to-upper-lip line the nose tip sits: changes as the head nods or the nose scrunches
+    drop = float((pts[1] - eye_mid) @ down) / (float((pts[13] - eye_mid) @ down) + 1e-6)
+    return {
+        'nose': (float(np.clip(yaw * 90, -24, 24)), float(np.clip((drop - 0.70) * 110, -20, 20))),
+        'open': opens, 'brow': brows, 'gaze': gaze / 2,
+        'mouth_open': ramp(dist(13, 14) / fw, 0.008, 0.13),
+        'mouth_wide': ramp(dist(61, 291) / fw, 0.36, 0.52),
+        'smile': float(np.clip((lip_mid - (pts[61] + pts[291]) * 0.5) @ down / fw / 0.04, -0.6, 1)),
+    }
+
+
+def _doll_colour(frame, pts, idx_poly, darkest=1.0):
+    """Median colour inside a landmark polygon (only its darkest fraction if darkest < 1)."""
+    H, W = frame.shape[:2]
+    poly = np.rint(pts[idx_poly]).astype(np.int32)
+    x, y, w, h = cv2.boundingRect(poly)
+    x0, y0, x1, y1 = max(0, x), max(0, y), min(W, x + w), min(H, y + h)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    m = np.zeros((y1 - y0, x1 - x0), np.uint8)
+    cv2.fillPoly(m, [poly - (x0, y0)], 255)
+    px = frame[y0:y1, x0:x1][m > 0].astype(np.float32)
+    if len(px) == 0:
+        return None
+    if darkest < 1.0:
+        lum = px.mean(1)
+        px = px[lum <= np.quantile(lum, darkest)]
+    return np.median(px, 0)
+
+
+_HAIR_MODEL_URL = ('https://storage.googleapis.com/mediapipe-models/image_segmenter/'
+                   'selfie_multiclass_256x256/float32/latest/selfie_multiclass_256x256.tflite')
+_hair_tool = None
+_hair_failed = False
+_doll_looks = []          # per face: smoothed colours and head position
+_doll_plate = {'img': None, 'seen': None}     # the background, learned as the head moves
+
+
+def _ensure_hair_segmenter():
+    global _hair_tool, _hair_failed
+    if _hair_tool is not None or _hair_failed:
+        return _hair_tool
+    try:
+        import os
+        path = os.path.join(os.path.dirname(_get_model_path()), 'selfie_multiclass_256x256.tflite')
+        if not os.path.exists(path):
+            print('[DollHead] Downloading hair segmentation model ...')
+            import urllib.request
+            urllib.request.urlretrieve(_HAIR_MODEL_URL, path + '.part')
+            os.replace(path + '.part', path)
+        from mediapipe.tasks import python as _mpt
+        from mediapipe.tasks.python import vision as _mpv
+        _hair_tool = _mpv.ImageSegmenter.create_from_options(_mpv.ImageSegmenterOptions(
+            base_options=_mpt.BaseOptions(model_asset_path=path), output_category_mask=True))
+    except Exception as e:
+        print(f'[DollHead] Hair segmentation unavailable: {e}')
+        _hair_failed = True
+    return _hair_tool
+
+
+_DOLL_ANCHORS = [10, 152, 234, 454, 1, 168]
+_doll_seg = {}            # per face: latest mask and the run in progress
+_doll_pool = None
+
+
+_person_tool = None
+_person_failed = False
+
+
+def _doll_person(crop):
+    """0..1 "is a person" for every pixel of this very frame (the small, fast background-blur model)."""
+    global _person_tool, _person_failed
+    if _person_tool is None and not _person_failed:
+        try:
+            import os, sys
+            name = 'selfie_segmenter.tflite'
+            path = os.path.join(getattr(sys, '_MEIPASS', os.path.dirname(_get_model_path())), name)
+            if not os.path.exists(path):
+                import urllib.request
+                urllib.request.urlretrieve('https://storage.googleapis.com/mediapipe-models/image_segmenter/'
+                                           'selfie_segmenter/float16/latest/' + name, path)
+            from mediapipe.tasks import python as _mpt
+            from mediapipe.tasks.python import vision as _mpv
+            _person_tool = _mpv.ImageSegmenter.create_from_options(_mpv.ImageSegmenterOptions(
+                base_options=_mpt.BaseOptions(model_asset_path=path),
+                output_category_mask=False, output_confidence_masks=True))
+        except Exception as e:
+            print(f'[DollHead] Person segmentation unavailable: {e}')
+            _person_failed = True
+    if _person_tool is None:
+        return None
+    import mediapipe as mp
+    rgb = np.ascontiguousarray(cv2.cvtColor(crop, cv2.COLOR_BGR2RGB))
+    result = _person_tool.segment(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb))
+    return np.squeeze(result.confidence_masks[0].numpy_view()).copy()
+
+
+def _doll_run_segmenter(tool, rgb, x0, y0, anchors):
+    import mediapipe as mp
+    cat = tool.segment(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)).category_mask.numpy_view()
+    return np.squeeze(cat).copy(), x0, y0, anchors
+
+
+def _doll_segment(frame, pts, fw, slot):
+    """(class mask, x0, y0, person) around one head: 1 hair, 2 body skin, 3 face skin, 4 clothes, 5 other.
+    The class model is slow, so it runs in the background and its latest mask is moved with the head,
+    then checked against a person mask of the current frame so it never drags background along."""
+    global _doll_pool
+    tool = _ensure_hair_segmenter()
+    if tool is None:
+        return None
+    H, W = frame.shape[:2]
+    side = int(fw * 3.4)
+    x0 = max(0, int(pts[168][0] - side / 2))
+    y0 = max(0, int(pts[168][1] - side * 0.55))
+    x1, y1 = min(W, x0 + side), min(H, y0 + side)
+    if x1 - x0 < 32 or y1 - y0 < 32:
+        return None
+    state = _doll_seg.setdefault(slot, {'done': None, 'busy': None, 'when': 0.0})
+    if state['busy'] is not None and state['busy'].done():
+        state['done'], state['busy'] = state['busy'].result(), None
+    if state['busy'] is None and time.monotonic() - state['when'] > 0.2:     # leave CPU for the video
+        state['when'] = time.monotonic()
+        if _doll_pool is None:
+            from concurrent.futures import ThreadPoolExecutor
+            _doll_pool = ThreadPoolExecutor(max_workers=1)     # one worker: the model is used by one thread
+        rgb = np.ascontiguousarray(cv2.cvtColor(frame[y0:y1, x0:x1], cv2.COLOR_BGR2RGB))
+        state['busy'] = _doll_pool.submit(_doll_run_segmenter, tool, rgb, x0, y0, pts[_DOLL_ANCHORS].copy())
+        if state['done'] is None:                              # first frame: wait for it
+            state['done'], state['busy'] = state['busy'].result(), None
+    cat, ox, oy, old = state['done']
+    M = cv2.estimateAffinePartial2D(old - (ox, oy), pts[_DOLL_ANCHORS] - (x0, y0))[0]
+    if M is None:
+        return None
+    cat = cv2.warpAffine(cat, M, (x1 - x0, y1 - y0), flags=cv2.INTER_NEAREST)
+    person = _doll_person(frame[y0:y1, x0:x1])
+    if person is not None:
+        k = max(3, int(fw * 0.12) | 1)                       # the hair may have moved: look around it
+        near = cv2.dilate((cat == 1).astype(np.uint8), np.ones((k, k), np.uint8))
+        here = person > 0.5
+        cat[(near > 0) & here & (cat == 0)] = 1
+        cat[~here] = 0
+    return cat, x0, y0, person
+
+
+def _doll_coords(shape, x0, y0, pts):
+    """Per pixel of a crop: (sideways, height above the chin) in the head's own axes."""
+    u, down = _axes(pts)
+    xs = np.arange(x0, x0 + shape[1], dtype=np.float32)[None, :] - pts[152][0]
+    ys = np.arange(y0, y0 + shape[0], dtype=np.float32)[:, None] - pts[152][1]
+    return xs * u[0] + ys * u[1], -(xs * down[0] + ys * down[1])
+
+
+def _doll_learn_background(frame, seg):
+    plate = _doll_plate
+    if plate['img'] is None or plate['img'].shape != frame.shape:
+        plate['img'] = frame.copy()
+        plate['seen'] = np.zeros(frame.shape[:2], np.uint8)
+    if seg is None:
+        return
+    cat, x0, y0, person = seg
+    box = (slice(y0, y0 + cat.shape[0]), slice(x0, x0 + cat.shape[1]))
+    empty = (cat == 0) if person is None else (person < 0.1)
+    bg = cv2.erode(empty.astype(np.uint8), np.ones((15, 15), np.uint8))
+    cv2.copyTo(frame[box], bg, plate['img'][box])
+    plate['seen'][box] |= bg
+
+
+def _doll_erase(out, frame, seg, pts, fw, covered):
+    """Paint background over whatever is left of the real head outside the doll."""
+    if seg is None:
+        return
+    cat, x0, y0, _ = seg
+    box = (slice(y0, y0 + cat.shape[0]), slice(x0, x0 + cat.shape[1]))
+    side, height = _doll_coords(cat.shape, x0, y0, pts)
+    head = (((cat == 1) | (cat == 3) | (cat == 5)) & (height > -0.12 * fw) & (np.abs(side) < 1.3 * fw))
+    head = head.astype(np.uint8)
+    k = max(3, int(fw * 0.07) | 1)
+    head = cv2.dilate(head, np.ones((k, k), np.uint8))
+    head[height < -0.2 * fw] = 0
+    head[covered[box] > 200] = 0
+    bx, by, bw, bh = cv2.boundingRect(head)
+    if bw == 0:
+        return
+    part = (slice(by, by + bh), slice(bx, bx + bw))          # only work where something is left over
+    head = head[part]
+    box = (slice(y0 + by, y0 + by + bh), slice(x0 + bx, x0 + bx + bw))
+    fill = _doll_plate['img'][box].copy()
+    unknown = head & (1 - _doll_plate['seen'][box])
+    if unknown.any():                                        # never seen: smear the surroundings in
+        k = 8
+        pad = (slice(max(0, box[0].start - 3 * k), box[0].stop + 3 * k),
+               slice(max(0, box[1].start - 3 * k), box[1].stop + 3 * k))
+        around = frame[pad]
+        hole = np.zeros(around.shape[:2], np.uint8)
+        oy, ox = box[0].start - pad[0].start, box[1].start - pad[1].start
+        hole[oy:oy + bh, ox:ox + bw] = head * 255
+        size = (max(8, around.shape[1] // k), max(8, around.shape[0] // k))
+        small = cv2.resize(around, size, interpolation=cv2.INTER_AREA)
+        hole = cv2.dilate(cv2.resize(hole, size, interpolation=cv2.INTER_AREA), np.ones((3, 3), np.uint8))
+        guess = cv2.inpaint(small, (hole > 0).astype(np.uint8), 2, cv2.INPAINT_TELEA)
+        guess = cv2.resize(guess, (around.shape[1], around.shape[0]))
+        cv2.copyTo(guess[oy:oy + bh, ox:ox + bw], unknown, fill)
+    k = max(3, int(fw * 0.04) | 1)
+    a3 = cv2.cvtColor(cv2.blur(head * 255, (k, k)), cv2.COLOR_GRAY2BGR)
+    a3[covered[box] > 200] = 0
+    roi = out[box]
+    cv2.add(cv2.multiply(roi, 255 - a3, scale=1.0 / 255), cv2.multiply(fill, a3, scale=1.0 / 255), roi)
+
+
+def _doll_hair_layers(man):
+    """Solid vinyl hair in neutral grey (tinted to the wearer later): short (to mid-head), or long."""
+    key = ('hair', man)
+    if key in _doll_cache:
+        return _doll_cache[key]
+    rng = np.random.default_rng(3)
+    back, front = _doll_new(), _doll_new()
+
+    def mask_of(shape):
+        m = np.zeros((_DOLL_H, _DOLL_W), np.uint8)
+        cv2.fillPoly(m, [np.rint(shape * _DOLL_S * 16).astype(np.int32)], 255, cv2.LINE_AA, shift=4)
+        return m.astype(np.float32) / 255.0
+
+    def strands(layer, guide, count, spread, clip):
+        curve = _doll_spline(guide, closed=False, n=20)
+        d = np.gradient(curve, axis=0)
+        nrm = np.stack([-d[:, 1], d[:, 0]], 1) / (np.linalg.norm(d, axis=1, keepdims=True) + 1e-6)
+        t = np.linspace(0, 1, len(curve))[:, None]
+        for _ in range(count):
+            wave = np.sin(t * 14 + rng.uniform(-0.5, 0.5)) * 9 * np.clip(t * 2 - 0.5, 0, 1)
+            line = curve + nrm * (rng.uniform(-spread, spread) * np.clip(t * 4, 0.15, 1) + wave)
+            _doll_paint(layer, (rng.uniform(85, 185),) * 3, lines=[line], width=rng.uniform(2, 6),
+                        alpha=0.8, clip=clip)
+
+    if man:
+        cap = _doll_spline([(450, 62), (600, 72), (735, 140), (815, 270), (828, 370), (806, 445), (772, 470),
+                            (742, 440), (737, 380), (715, 310), (660, 258), (560, 232), (450, 250), (330, 222),
+                            (235, 258), (185, 310), (163, 380), (158, 440), (128, 470), (94, 445), (72, 370),
+                            (85, 270), (165, 140), (300, 72)])
+        clip = mask_of(cap)
+        _doll_paint(front, (120, 120, 120), polys=[cap])
+        _doll_paint(front, (70, 70, 70), lines=[np.vstack([cap, cap[:1]])], width=24, blur=9, alpha=0.8, clip=clip)
+        # swept up and across from a side parting
+        for x in np.linspace(150, 760, 15):
+            strands(front, [(330, 90), (x * 0.6 + 200, 130), (x, 245)], 9, 24, clip)
+        for side in (-1, 1):
+            strands(front, [(450 + side * 250, 120), (450 + side * 345, 300), (450 + side * 325, 455)], 40, 34, clip)
+        _doll_paint(front, (240, 240, 240), lines=[_doll_spline([(220, 175), (350, 105), (520, 98), (660, 140)], closed=False)],
+                    width=30, blur=15, alpha=0.45, clip=clip)
+        _doll_cache[key] = (back, front)
+        return back, front
+
+    shape = _doll_spline([(450, 68), (660, 118), (795, 290), (830, 520), (830, 720), (805, 950), (680, 1010),
+                          (600, 770), (450, 700), (300, 770), (220, 1010), (95, 950), (70, 720), (70, 520),
+                          (105, 290), (240, 118)])
+    clip = mask_of(shape)
+    _doll_paint(back, (92, 92, 92), polys=[shape])
+    for m in (1, -1):
+        strands(back, [(450 - m * 60, 110), (450 - m * 300, 300), (450 - m * 320, 600), (450 - m * 290, 990)], 45, 70, clip)
+
+    for m in (1, -1):
+        def mx(pts):
+            return [(450 + m * (x - 450), y) for x, y in pts]
+        shape = _doll_spline(mx([(456, 92), (300, 112), (165, 215), (95, 370), (78, 540), (70, 720), (68, 890),
+                                 (135, 975), (188, 850), (168, 680), (150, 500), (170, 345), (270, 220),
+                                 (385, 176), (456, 152)]))
+        clip = mask_of(shape)
+        _doll_paint(front, (128, 128, 128), polys=[shape])
+        _doll_paint(front, (70, 70, 70), lines=[np.vstack([shape, shape[:1]])], width=22, blur=8, alpha=0.7, clip=clip)
+        for guide, count, spread in (([(455, 100), (270, 160), (140, 320), (115, 560), (110, 940)], 55, 45),
+                                     ([(455, 140), (320, 185), (190, 300), (135, 480), (150, 700), (120, 930)], 30, 22)):
+            strands(front, mx(guide), count, spread, clip)
+        _doll_paint(front, (240, 240, 240), lines=[_doll_spline(mx([(400, 122), (270, 160), (180, 250), (135, 360)]), closed=False)],
+                    width=30, blur=14, alpha=0.55, clip=clip)
+    _doll_cache[key] = (back, front)
+    return back, front
+
+
+def _doll_look(slot):
+    while len(_doll_looks) <= slot:
+        _doll_looks.append({'age': 0, 'man': None, 'colours': None, 'layer': None, 'shift': None})
+    return _doll_looks[slot]
+
+
+def _doll_like_face(man):
+    """Neutral vinyl face with ears, chin shadow and gloss (tinted to the wearer later)."""
+    key = ('face', man)
+    if key not in _doll_cache:
+        layer = _doll_new()
+        _doll_paint(layer, (0, 0, 0), polys=[_doll_ellipse(450, 728, 190, 45)], blur=24, alpha=0.4)
+        for side in (-1, 1):
+            ear = 450 + side * 325
+            _doll_paint(layer, _DOLL_SKIN, polys=[_doll_ellipse(ear, 505, 38, 66)])
+            _doll_paint(layer, (125, 150, 195), polys=[_doll_ellipse(ear + side * 6, 505, 16, 36)], blur=7)
+        _doll_paint_face(layer, makeup=not man)
+        _doll_paint(layer, (255, 255, 255), polys=[_doll_ellipse(385, 265, 85, 42, -18)], blur=26, alpha=0.3)
+        _doll_cache[key] = layer
+    return _doll_cache[key]
+
+
+def _doll_likeness_layer(frame, pts, look, man, seg):
+    """(hair + face, front hair, feature style) in this person's own colouring, with their facial hair."""
+    def pick(value, fallback):
+        return np.asarray(fallback if value is None else value, np.float32)
+
+    cheeks = [c for c in (_doll_colour(frame, pts, i) for i in ([117, 118, 101, 205, 187, 123], [346, 347, 330, 425, 411, 352]))
+              if c is not None]
+    skin = pick(np.mean(cheeks, 0) if cheeks else None, _DOLL_SKIN)
+    brow = pick(_doll_colour(frame, pts, _LEFT_BROW_IDX, 0.35), (40, 50, 70))
+    iris = pick(_doll_colour(frame, pts, [474, 475, 476, 477], 0.7), (50, 70, 100))
+    lip = pick(_doll_colour(frame, pts, _MOUTH_OUTER_LOOP, 0.8), (70, 80, 190))
+    upper = pick(_doll_colour(frame, pts, [98, 2, 327, 267, 0, 37]), skin)          # moustache area
+    chin = pick(_doll_colour(frame, pts, [182, 18, 406, 369, 152, 140]), skin)     # beard area
+    new = np.stack([skin, brow, iris, lip, upper, chin])
+    look['colours'] = new if look['colours'] is None else look['colours'] * 0.7 + new * 0.3
+    skin, brow, iris, lip, upper, chin = look['colours']
+    tone = np.clip(skin * 1.04 + 6, 0, 255)
+
+    face = _doll_like_face(man).copy()
+    face[..., :3] *= np.clip(tone / np.asarray(_DOLL_SKIN, np.float32), 0.25, 1.2)
+    whiskers = []                       # drawn with the mouth every frame, so they move with the lips
+    if man:
+        lip = skin * np.array([0.82, 0.80, 0.98], np.float32)
+        rng = np.random.default_rng(11)
+        for colour, shape in ((upper, [(385, 604), (450, 586), (515, 604), (500, 614), (450, 606), (400, 614)]),
+                              (chin, [(300, 600), (360, 650), (450, 668), (540, 650), (600, 600), (590, 670), (450, 702), (310, 670)])):
+            strength = float(np.clip((skin.mean() - colour.mean() - 6) / 45, 0, 0.9))
+            grey = float(np.clip((colour.mean() - skin.mean() - 4) / 30, 0, 0.9))          # white whiskers
+            strength = max(strength, grey)
+            if strength < 0.05:
+                continue
+            poly = np.asarray(shape, np.float32)
+            box = cv2.boundingRect(poly)
+            dots = rng.uniform((box[0], box[1]), (box[0] + box[2], box[1] + box[3]), (420, 2))
+            dots = [d for d in dots if cv2.pointPolygonTest(poly, (float(d[0]), float(d[1])), False) >= 0]
+            whiskers.append((colour, strength, poly, np.asarray(dots, np.float32).reshape(-1, 2), shape[0][1] < 620
+                             and len(shape) == 6))
+    else:
+        lip = np.clip(lip.mean() + (lip - lip.mean()) * 1.35, 0, 255)
+    st = {'iris': np.clip(iris * 1.15 + 8, 0, 200), 'lip': lip, 'hair': np.clip(brow / 0.3, 0, 500),
+          'crease': tone * np.array([0.55, 0.6, 0.72], np.float32), 'eye': 0.84 if man else 1.08, 'man': man,
+          'tint': tone / np.asarray(_DOLL_SKIN, np.float32), 'whiskers': whiskers, 'skin_mask': face[..., 3].copy()}
+
+    # hair: the drawn style, in their hair colour
+    if seg is not None:
+        cat, x0, y0, _ = seg
+        px = frame[y0:y0 + cat.shape[0], x0:x0 + cat.shape[1]][cat == 1]
+        if len(px) > 200:
+            found = np.median(px[::4].astype(np.float32), 0)
+            look['hair'] = found if look.get('hair') is None else look['hair'] * 0.7 + found * 0.3
+    colour = pick(look.get('hair'), brow)
+    back, front = (layer.copy() for layer in _doll_hair_layers(man))
+    grade = ((colour * 1.08 + 4) / 128.0).astype(np.float32)
+    back[..., :3] *= grade
+    front[..., :3] *= grade
+    base = back * (1 - face[..., 3:]) + face
+    return base, front, st
+
+
+def _doll_bytes(layer):
+    return np.clip(layer * np.array([1, 1, 1, 255], np.float32), 0, 255).astype(np.uint8)
+
+
+def _doll_over(dst, src):
+    """Premultiplied uint8 BGRA `src` over `dst` (BGR or BGRA), in place."""
+    inv = cv2.cvtColor(255 - src[..., 3], cv2.COLOR_GRAY2BGR if dst.shape[2] == 3 else cv2.COLOR_GRAY2BGRA)
+    cv2.multiply(dst, inv, dst, 1.0 / 255)
+    cv2.add(dst, src if dst.shape[2] == 4 else src[..., :3], dst)
+
+
+# Auto face choice: a small gender classifier (tinylens/gender-classifier-small, Apache-2.0)
+_GENDER_URL = 'https://huggingface.co/tinylens/gender-classifier-small/resolve/main/onnx/model.onnx'
+_GENDER_FILE = 'gender_classifier.onnx'
+_gender_net = None
+_gender_failed = False
+_gender_faces = []          # per person: where they are, smoothed "is a woman" score and the choice
+
+
+def _ensure_gender_net():
+    global _gender_net, _gender_failed
+    if _gender_net is None and not _gender_failed:
+        try:
+            import os
+            path = os.path.join(os.path.dirname(_get_model_path()), _GENDER_FILE)
+            if not os.path.exists(path):
+                print('[DollHead] Downloading face classifier ...')
+                import urllib.request
+                urllib.request.urlretrieve(_GENDER_URL, path + '.part')
+                os.replace(path + '.part', path)
+            _gender_net = cv2.dnn.readNetFromONNX(path)
+        except Exception as e:
+            print(f'[DollHead] Face classifier unavailable: {e}')
+            _gender_failed = True
+    return _gender_net
+
+
+def _gender_score(frame, pts):
+    """0..1 "is a woman" for the face at these landmarks, or None without the model."""
+    net = _ensure_gender_net()
+    if net is None:
+        return None
+    lo, hi = pts.min(0), pts.max(0)
+    side = float((hi - lo).max()) * 1.6                      # square crop with some margin
+    k = 224.0 / side
+    M = np.float32([[k, 0, 112 - k * (lo[0] + hi[0]) * 0.5], [0, k, 112 - k * (lo[1] + hi[1]) * 0.5]])
+    crop = cv2.warpAffine(frame, M, (224, 224), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
+    x = cv2.cvtColor(crop, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
+    x = (x - np.float32([0.485, 0.456, 0.406])) / np.float32([0.229, 0.224, 0.225])
+    net.setInput(x.transpose(2, 0, 1)[None])
+    logits = net.forward().ravel()                           # [female, male]
+    return float(1.0 / (1.0 + np.exp(np.clip(logits[1] - logits[0], -30, 30))))
+
+
+def _doll_auto_man(frame, pts, fw):
+    """True for the man's face. Follows each person by position and averages over many frames."""
+    centre = pts[1].copy()
+    near = [f for f in _gender_faces if np.linalg.norm(f['at'] - centre) < fw]
+    if near:
+        face = min(near, key=lambda f: np.linalg.norm(f['at'] - centre))
+    else:
+        face = {'score': None, 'man': True, 'age': 0}
+        _gender_faces.append(face)
+        del _gender_faces[:-8]                               # forget people who left long ago
+    face['at'] = centre
+    if face['score'] is None or face['age'] % 8 == 0:
+        p = _gender_score(frame, pts)
+        if p is not None:
+            if face['score'] is None:
+                face['score'], face['man'] = p, p < 0.5
+            else:
+                face['score'] = face['score'] * 0.8 + p * 0.2
+                if abs(face['score'] - 0.5) > 0.1:           # a doubtful score keeps the last choice
+                    face['man'] = face['score'] < 0.5
+    face['age'] += 1
+    return face['man']
+
+
+def fx_doll_head(frame, state):
+    faces = _monster_faces(frame)
+    if not faces:
+        _beauty_prev['pts'] = None
+        return frame
+    si = int(np.clip(state.get('dollStyle', 0), 0, len(_DOLL_STYLES))) - 1     # -1: looks like me
+    size = state.get('dollSize', 175) / 100.0
+    choice = int(state.get('dollFace', 0))                  # auto, man, woman
+    H, W = frame.shape[:2]
+    out = frame.copy()
+    stable = _beauty_stabilise(faces)                       # steady placement
+    order = sorted(range(len(faces)), key=lambda i: faces[i][5])          # nearest head on top
+    for i in order:
+        x0, y0, _, _, pts, fw, _ = stable[i]
+        pts = pts + np.array([x0, y0], np.float32)
+        ex = _doll_expression(faces[i][4], faces[i][5])      # raw points, so blinks stay crisp
+        u, down = _axes(pts)
+        seg = _doll_segment(frame, pts, fw, i)
+        _doll_learn_background(frame, seg)
+        look = _doll_look(i)
+        man = _doll_auto_man(frame, pts, fw) if choice == 0 else choice == 1
+
+        # centre the doll on the whole head (ears and hair), not just the face, so turning stays covered
+        shift = 0.0
+        if seg is not None:
+            side, height = _doll_coords(seg[0].shape, seg[1], seg[2], pts)
+            head = ((seg[0] == 1) | (seg[0] == 3)) & (height > 0) & (np.abs(side) < 1.3 * fw)
+            if head.any():
+                lo, hi = np.percentile(side[head], (1, 99))
+                shift = float((lo + hi) * 0.5) / fw
+        # highest point of their head, in face widths above the chin: rise at once, settle slowly
+        crown = 0.0
+        if seg is not None and head.any():
+            crown = float(np.percentile(height[head], 99.8)) / fw
+        old = look.get('crown', 0.0)
+        look['crown'] = crown if crown > old else old * 0.92 + crown * 0.08
+        look['shift'] = shift if look['shift'] is None else look['shift'] * 0.5 + shift * 0.5
+
+        if si < 0:
+            if look['layer'] is None or look['man'] != man or look['age'] % 10 == 0:
+                base, hair, st = _doll_likeness_layer(frame, pts, look, man, seg)
+                look['layer'], look['man'] = (_doll_bytes(base), _doll_bytes(hair), st), man
+            back, front, st = look['layer']
+        else:
+            st = _DOLL_STYLES[si]
+            if (si, 'bytes') not in _doll_cache:
+                _doll_cache[(si, 'bytes')] = tuple(_doll_bytes(x) for x in _doll_static(si))
+            back, front = _doll_cache[(si, 'bytes')]
+        look['age'] += 1
+
+        feat = _doll_new()
+        _doll_features(feat, st, ex)
+        yaw = float(np.clip((pts[1] - (pts[234] + pts[454]) * 0.5) @ u / fw, -0.3, 0.3))
+        M = np.float32([[1, 0, yaw * 190 * _DOLL_S], [0, 1, 0]])
+        feat = cv2.warpAffine(feat, M, (_DOLL_W, _DOLL_H))
+        head = back.copy()
+        rows = slice(int(230 * _DOLL_S), int(790 * _DOLL_S))       # features only live here
+        _doll_over(head[rows], _doll_bytes(feat[rows]))
+        if front is not None:
+            _doll_over(head, front)
+
+        # place: design point (450, 706) is the chin, 604 design units span `size` face widths
+        scale = fw * size / (604 * _DOLL_S)
+        # the doll's chin follows the jaw; the extra length of an open mouth stretches it, so the crown stays put
+        gape = float(np.linalg.norm(faces[i][4][13] - faces[i][4][14]))
+        anchor = faces[i][4][152] + (faces[i][0], faces[i][1]) + down * fw * 0.17 + u * fw * look['shift']
+        tall = 1.06 + gape / (0.84 * size * fw)
+        # the top of the doll (644 design units above its chin) must reach the top of their head
+        top = (look['crown'] + 0.17 + 0.10) * fw
+        tall = max(tall, min(1.6, top / (644 * fw * size / 604.0)))
+        pivot = np.array([450, 706], np.float32) * _DOLL_S
+        if scale < 0.6:                                      # pre-shrink to avoid aliasing
+            head = cv2.resize(head, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+            scale, pivot = scale * 2, pivot * 0.5
+        A = np.float32([[u[0], down[0] * tall], [u[1], down[1] * tall]]) * scale
+        T = np.column_stack([A, anchor - A @ pivot]).astype(np.float32)
+        hh, hw = head.shape[:2]
+        corners = np.float32([[0, 0], [hw, 0], [hw, hh], [0, hh]]) @ A.T + T[:, 2]
+        bx0, by0 = np.maximum(np.floor(corners.min(0)).astype(int), 0)
+        bx1, by1 = np.minimum(np.ceil(corners.max(0)).astype(int), (W, H))
+        if bx1 <= bx0 or by1 <= by0:
+            continue
+        T[:, 2] -= (bx0, by0)
+        warped = cv2.warpAffine(head, T, (int(bx1 - bx0), int(by1 - by0)), flags=cv2.INTER_LINEAR)
+        if si >= 0:                                          # follow the room's lighting a little
+            light = float(np.clip(0.70 + cv2.mean(frame)[1] / 255.0, 0.85, 1.05))
+            cv2.multiply(warped, (light, light, light, 1.0), warped)
+        _doll_over(out[by0:by1, bx0:bx1], warped)
+
+        covered = np.zeros((H, W), np.uint8)
+        covered[by0:by1, bx0:bx1] = warped[..., 3]
+        _doll_erase(out, frame, seg, pts, fw, covered)
+    return out
+
+
 _EFFECTS_RAW = {
     'none':          {'label': 'None',               'icon': '🚫', 'fn': fx_none,          'controls': []},
     'ascii':         {'label': 'ASCII Art',          'icon': '📝', 'fn': fx_ascii,         'controls': [('asciiRes','Resolution','px',4,20,8,'int')]},
@@ -2271,6 +3117,7 @@ _EFFECTS_RAW = {
     'thermal':       {'label': 'Thermal Camera',     'icon': '🌡', 'fn': fx_thermal,       'controls': []},
     'twist':         {'label': 'Twist/Spiral',       'icon': '🌀', 'fn': fx_twist,         'controls': [('twistAmount','Twist','%',0,100,50,'int')]},
     'tv_snow':       {'label': 'TV Snow',            'icon': '📺', 'fn': fx_tv_snow,       'controls': [('snowGhost','Ghost Strength','%',0,80,30,'int')]},
+    'doll_head':     {'label': 'Doll Head',          'icon': '🎎', 'fn': fx_doll_head,     'controls': [('dollStyle','Doll',['Looks Like Me','Red  Plaid Bows','Blonde  Lace Bow','Violet  Goth Clips'],0,3,0,'choice'),('dollFace','Face (Like Me)',['Auto','Man','Woman'],0,2,0,'choice'),('dollSize','Head Size','%',130,230,175,'int')]},
     'skeleton':      {'label': 'Skeleton',           'icon': '💀', 'fn': fx_skeleton,      'controls': [('skullDecor','Flower Decor (0 = off)','%',0,100,60,'int'),('skullGlow','Eye Glow','%',0,100,50,'int')]},
     'mummy':         {'label': 'Mummy',              'icon': '🩹', 'fn': fx_mummy,         'controls': [('mummyGrime','Grime','%',0,100,40,'int')]},
     'zombie':        {'label': 'Zombie',             'icon': '🧟', 'fn': fx_zombie,        'controls': [('zombieDecay','Decay','%',0,100,60,'int'),('zombieBlood','Blood','%',0,100,70,'int')]},

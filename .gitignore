@@ -39,3 +39,5 @@ desktop.ini
 
 # Large release binaries (host on GitHub Releases instead)
 *.zip
+selfie_multiclass_256x256.tflite
+gender_classifier.onnx
