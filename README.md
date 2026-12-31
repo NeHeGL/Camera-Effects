@@ -6,6 +6,14 @@ A real-time webcam effects application built with Python, PyQt6, OpenCV, and Med
 
 ---
 
+## What's New
+
+### v2.0.0
+
+- **Added:** build scripts for Linux (`build_linux.sh`) and macOS (`build_mac.sh`). Windows is tested most; macOS is untested. The download is for Windows.
+- The Windows build script is now `build_windows.bat` (was `build.bat`).
+- The Windows camera driver setting is now used only on Windows.
+
 ## What's New in v1.3.0
 
 - **Added: Doll Head** — replaces your head with a big-headed vinyl doll that blinks, looks around and talks along with you:
