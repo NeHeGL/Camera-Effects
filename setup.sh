@@ -10,7 +10,7 @@ if command -v apt-get >/dev/null 2>&1; then
     need=""
     "${PYTHON:-python3}" -c "import ensurepip" 2>/dev/null || need="$need python3-venv"
     command -v objdump >/dev/null 2>&1 || need="$need binutils"
-    for p in fonts-noto-color-emoji libxcb-cursor0; do
+    for p in fonts-noto-color-emoji libxcb-cursor0 libegl1 libgl1 libxkbcommon-x11-0; do
         dpkg -s "$p" >/dev/null 2>&1 || need="$need $p"
     done
     if [ -n "$need" ]; then
@@ -37,7 +37,7 @@ if command -v apt-get >/dev/null 2>&1; then
     need=""
     "${PYTHON:-python3}" -c "import ensurepip" 2>/dev/null || need="$need python3-venv"
     command -v objdump >/dev/null 2>&1 || need="$need binutils"
-    for p in fonts-noto-color-emoji libxcb-cursor0; do
+    for p in fonts-noto-color-emoji libxcb-cursor0 libegl1 libgl1 libxkbcommon-x11-0; do
         dpkg -s "$p" >/dev/null 2>&1 || need="$need $p"
     done
     if [ -n "$need" ]; then
