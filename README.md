@@ -1,5 +1,7 @@
 # Camera Effects Playground
 
+**Runs on Windows, Linux and macOS.** The release download is for Windows; on Linux and macOS, build from source with `build_linux.sh` or `build_mac.sh`. macOS is untested.
+
 **2026 Jeff Molofee (NeHe)**
 
 A real-time webcam effects application built with Python, PyQt6, OpenCV, and MediaPipe. All processing runs locally — no browser, no cloud, no external services.
