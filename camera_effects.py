@@ -638,6 +638,9 @@ class MainWindow(QMainWindow):
 
 # ── Entry point ───────────────────────────────────────────────────
 if __name__ == '__main__':
+    # OpenCV points Qt at its own plugins when imported, and the window then cannot open on Linux
+    if sys.platform.startswith("linux"):
+        os.environ.pop("QT_QPA_PLATFORM_PLUGIN_PATH", None)
     app = QApplication(sys.argv)
     app.setStyle('Fusion')
     # Dark palette
