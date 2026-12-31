@@ -41,3 +41,4 @@ desktop.ini
 *.zip
 selfie_multiclass_256x256.tflite
 gender_classifier.onnx
+.venv-unix/

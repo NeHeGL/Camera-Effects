@@ -10,6 +10,7 @@ os.environ['GLOG_minloglevel'] = '2'
 os.environ['TF_CPP_MIN_LOG_LEVEL'] = '3'
 os.environ['MEDIAPIPE_DISABLE_GPU'] = '1'
 import cv2
+CAMERA_API = cv2.CAP_DSHOW if sys.platform == "win32" else cv2.CAP_ANY
 import numpy as np
 import mediapipe as mp
 
@@ -54,7 +55,7 @@ class CaptureThread(QThread):
         self.frame_pending = False
 
     def run(self):
-        cap = cv2.VideoCapture(self.device_id, cv2.CAP_DSHOW)
+        cap = cv2.VideoCapture(self.device_id, CAMERA_API)
         cap.set(cv2.CAP_PROP_FRAME_WIDTH,  1280)
         cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 720)
         cap.set(cv2.CAP_PROP_FPS, 30)
@@ -415,7 +416,7 @@ class MainWindow(QMainWindow):
     def _populate_cameras(self):
         self.cam_combo.clear()
         for i in range(5):
-            cap = cv2.VideoCapture(i, cv2.CAP_DSHOW)
+            cap = cv2.VideoCapture(i, CAMERA_API)
             if cap.isOpened():
                 self.cam_combo.addItem(f'Camera {i}', i)
                 cap.release()
